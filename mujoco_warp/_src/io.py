@@ -14,6 +14,7 @@
 # ==============================================================================
 
 import dataclasses
+import math
 import warnings
 from typing import Any, Optional, Sequence
 
@@ -22,6 +23,7 @@ import numpy as np
 import warp as wp
 
 from mujoco_warp._src import bvh
+from mujoco_warp._src import active
 from mujoco_warp._src import math as mjmath
 from mujoco_warp._src import render_util
 from mujoco_warp._src import smooth
@@ -42,7 +44,88 @@ def _is_array_spec(typ) -> bool:
   return isinstance(typ, wp.array) or type(typ).__name__ == "_ArrayAnnotation"
 
 
-def _create_array(data: Any, spec, sizes: dict[str, int]) -> wp.array | None:
+def _canonical_dtype(dtype):
+  if dtype is int:
+    return wp.int32
+  if dtype is float:
+    return wp.float32
+  if dtype is bool:
+    return wp.bool
+  return dtype
+
+
+def _dtype_size(dtype) -> int:
+  return wp.types.type_size_in_bytes(_canonical_dtype(dtype))
+
+
+def _row_bytes(shape: tuple[int, ...], dtype) -> int:
+  if not shape:
+    return _dtype_size(dtype)
+  return math.prod(shape[1:]) * _dtype_size(dtype)
+
+
+def _contiguous_strides(shape: tuple[int, ...], dtype) -> tuple[int, ...]:
+  item_size = _dtype_size(dtype)
+  if not shape:
+    return (item_size,)
+  strides = [item_size] * len(shape)
+  for i in range(len(shape) - 2, -1, -1):
+    strides[i] = strides[i + 1] * shape[i + 1]
+  return tuple(strides)
+
+
+def _create_named_array(
+  name: str,
+  data: Any,
+  *,
+  shape: tuple[int, ...] | None,
+  dtype,
+  world_arena: Any | None = None,
+) -> wp.array | None:
+  if data is None and shape is None:
+    return None
+
+  if shape is not None:
+    shape = tuple(int(dim) for dim in shape)
+
+  if (
+    world_arena is not None
+    and shape is not None
+    and shape
+    and shape[0] == getattr(world_arena, "nworld", shape[0])
+    and _row_bytes(shape, dtype) > 0
+    and (
+      not hasattr(world_arena, "should_back")
+      or world_arena.should_back(name)
+    )
+  ):
+    array = world_arena.allocate_array(
+      name=name,
+      shape=shape,
+      dtype=_canonical_dtype(dtype),
+      row_bytes=_row_bytes(shape, dtype),
+      contiguous_strides=_contiguous_strides(shape, dtype),
+    )
+    if data is None:
+      src = wp.zeros(shape, dtype=dtype, device=array.device)
+    else:
+      src = wp.array(np.array(data), dtype=dtype, shape=shape, device=array.device)
+    wp.copy(array, src)
+    return array
+
+  if data is None:
+    return wp.zeros(shape, dtype=dtype)
+  return wp.array(np.array(data), dtype=dtype, shape=shape)
+
+
+def _create_array(
+  data: Any,
+  spec,
+  sizes: dict[str, int],
+  *,
+  name: str = "",
+  world_arena: Any | None = None,
+) -> wp.array | None:
   """Creates a warp array and populates it with data.
 
   The array shape is determined by a field spec referencing MjModel / MjData array sizes.
@@ -52,12 +135,19 @@ def _create_array(data: Any, spec, sizes: dict[str, int]) -> wp.array | None:
   if spec_shape != (0,):
     shape = tuple(sizes[dim] if isinstance(dim, str) else dim for dim in spec_shape)
 
-  if data is None and shape is None:
-    return None  # nothing to do
-  elif data is None:
-    array = wp.zeros(shape, dtype=spec.dtype)
-  else:
-    array = wp.array(np.array(data), dtype=spec.dtype, shape=shape)
+  array = _create_named_array(
+    name=name,
+    data=data,
+    shape=shape,
+    dtype=spec.dtype,
+    world_arena=(
+      world_arena
+      if spec_shape and spec_shape[0] == "nworld"
+      else None
+    ),
+  )
+  if array is None:
+    return None
 
   if spec_shape and spec_shape[0] == "*":
     # add private attribute for JAX to determine which fields are batched
@@ -65,6 +155,37 @@ def _create_array(data: Any, spec, sizes: dict[str, int]) -> wp.array | None:
     # also set stride 0 to 0 which is expected legacy behavior (but is deprecated)
     array.strides = (0,) + array.strides[1:]
   return array
+
+
+def nworld_capacity(d: types.Data) -> int:
+  """Returns the allocated world capacity of a ``Data`` object.
+
+  ``d.nworld`` is the logical active world count used for launch dimensions.
+  It may be reduced below the allocated capacity by ``set_active_nworld``.
+  The storage capacity is inferred from world-major state arrays.
+  """
+  return int(d.qpos.shape[0])
+
+
+def set_active_nworld(d: types.Data, nworld: int) -> None:
+  """Set the logical active prefix of worlds without reallocating ``Data``.
+
+  This is a prefix-only logical shrink/grow helper: kernels launched after this
+  call use ``d.nworld`` as their active world count, while the underlying arrays
+  keep their original capacity. Callers that use CUDA graphs must destroy and
+  recapture graphs after changing this value.
+
+  This helper does not release memory, does not adjust the global contact pool
+  (``d.naconmax`` / ``d.naccdmax``), and does not make arbitrary non-prefix
+  subviews safe.
+  """
+  active = int(nworld)
+  capacity = nworld_capacity(d)
+  if active < 1:
+    raise ValueError("active nworld must be >= 1")
+  if active > capacity:
+    raise ValueError(f"active nworld {active} exceeds allocated capacity {capacity}")
+  d.nworld = active
 
 
 def _create_constraint(
@@ -75,6 +196,7 @@ def _create_constraint(
   sizes: dict,
   island_enabled: bool,
   mjd=None,
+  world_arena: Any | None = None,
 ) -> types.Constraint:
   """Construct a types.Constraint with standard and island local fields allocated properly."""
   efc_kwargs = {"J_rownnz": None, "J_rowadr": None, "J_colind": None, "J": None}
@@ -82,30 +204,93 @@ def _create_constraint(
 
   for f in dataclasses.fields(types.Constraint):
     if f.name == "itype":
-      efc_kwargs[f.name] = wp.empty((nworld, njmax if island_enabled else 0), dtype=int)
+      efc_kwargs[f.name] = _create_named_array(
+        f"efc.{f.name}",
+        None,
+        shape=(nworld, njmax if island_enabled else 0),
+        dtype=int,
+        world_arena=world_arena,
+      )
     elif f.name == "iid":
-      efc_kwargs[f.name] = wp.empty((nworld, njmax if island_enabled else 0), dtype=int)
+      efc_kwargs[f.name] = _create_named_array(
+        f"efc.{f.name}",
+        None,
+        shape=(nworld, njmax if island_enabled else 0),
+        dtype=int,
+        world_arena=world_arena,
+      )
     elif f.name == "iJ_rownnz":
-      efc_kwargs[f.name] = wp.empty((nworld, njmax if island_enabled else 0) if sparse else (nworld, 0), dtype=int)
+      efc_kwargs[f.name] = _create_named_array(
+        f"efc.{f.name}",
+        None,
+        shape=(nworld, njmax if island_enabled else 0) if sparse else (nworld, 0),
+        dtype=int,
+        world_arena=world_arena,
+      )
     elif f.name == "iJ_rowadr":
-      efc_kwargs[f.name] = wp.empty((nworld, njmax if island_enabled else 0) if sparse else (nworld, 0), dtype=int)
+      efc_kwargs[f.name] = _create_named_array(
+        f"efc.{f.name}",
+        None,
+        shape=(nworld, njmax if island_enabled else 0) if sparse else (nworld, 0),
+        dtype=int,
+        world_arena=world_arena,
+      )
     elif f.name == "iJ_colind":
-      efc_kwargs[f.name] = wp.empty((nworld, 1, njmax_nnz if island_enabled else 0) if sparse else (nworld, 0, 0), dtype=int)
+      efc_kwargs[f.name] = _create_named_array(
+        f"efc.{f.name}",
+        None,
+        shape=(nworld, 1, njmax_nnz if island_enabled else 0) if sparse else (nworld, 0, 0),
+        dtype=int,
+        world_arena=world_arena,
+      )
     elif f.name == "iJ":
-      efc_kwargs[f.name] = wp.empty(
-        (nworld, 1, njmax_nnz if island_enabled else 0) if sparse else (nworld, njmax if island_enabled else 0, mjm.nv),
+      efc_kwargs[f.name] = _create_named_array(
+        f"efc.{f.name}",
+        None,
+        shape=(nworld, 1, njmax_nnz if island_enabled else 0) if sparse else (nworld, njmax if island_enabled else 0, mjm.nv),
         dtype=float,
+        world_arena=world_arena,
       )
     elif f.name == "iD":
-      efc_kwargs[f.name] = wp.empty((nworld, njmax if island_enabled else 0), dtype=float)
+      efc_kwargs[f.name] = _create_named_array(
+        f"efc.{f.name}",
+        None,
+        shape=(nworld, njmax if island_enabled else 0),
+        dtype=float,
+        world_arena=world_arena,
+      )
     elif f.name == "iaref":
-      efc_kwargs[f.name] = wp.empty((nworld, njmax if island_enabled else 0), dtype=float)
+      efc_kwargs[f.name] = _create_named_array(
+        f"efc.{f.name}",
+        None,
+        shape=(nworld, njmax if island_enabled else 0),
+        dtype=float,
+        world_arena=world_arena,
+      )
     elif f.name == "ifrictionloss":
-      efc_kwargs[f.name] = wp.empty((nworld, njmax if island_enabled else 0), dtype=float)
+      efc_kwargs[f.name] = _create_named_array(
+        f"efc.{f.name}",
+        None,
+        shape=(nworld, njmax if island_enabled else 0),
+        dtype=float,
+        world_arena=world_arena,
+      )
     elif f.name == "iforce":
-      efc_kwargs[f.name] = wp.empty((nworld, njmax if island_enabled else 0), dtype=float)
+      efc_kwargs[f.name] = _create_named_array(
+        f"efc.{f.name}",
+        None,
+        shape=(nworld, njmax if island_enabled else 0),
+        dtype=float,
+        world_arena=world_arena,
+      )
     elif f.name == "istate":
-      efc_kwargs[f.name] = wp.empty((nworld, njmax if island_enabled else 0), dtype=int)
+      efc_kwargs[f.name] = _create_named_array(
+        f"efc.{f.name}",
+        None,
+        shape=(nworld, njmax if island_enabled else 0),
+        dtype=int,
+        world_arena=world_arena,
+      )
     else:
       if f.name in efc_kwargs:
         continue
@@ -115,9 +300,21 @@ def _create_constraint(
         val = np.zeros(shape, dtype=f.type.dtype)
         if f.name in ("type", "id", "pos", "margin", "D", "vel", "aref", "frictionloss", "force"):
           val[:, : mjd.nefc] = np.tile(getattr(mjd, "efc_" + f.name), (nworld, 1))
-        efc_kwargs[f.name] = wp.array(val, dtype=f.type.dtype)
+        efc_kwargs[f.name] = _create_array(
+          val,
+          f.type,
+          sizes,
+          name=f"efc.{f.name}",
+          world_arena=world_arena,
+        )
       else:
-        efc_kwargs[f.name] = _create_array(None, f.type, sizes)
+        efc_kwargs[f.name] = _create_array(
+          None,
+          f.type,
+          sizes,
+          name=f"efc.{f.name}",
+          world_arena=world_arena,
+        )
 
   return types.Constraint(**efc_kwargs)
 
@@ -991,34 +1188,47 @@ def _allocate_island_arrays(
   njmax: int,
   island_enabled: bool,
   mjd: mujoco.MjData,
+  world_arena: Any | None = None,
 ):
   ntree_size = mjm.ntree if island_enabled else 0
   nv_size = mjm.nv if island_enabled else 0
   njmax_size = njmax if island_enabled else 0
 
-  d.nisland = wp.array(np.full(nworld, mjd.nisland), dtype=int)
-  d.tree_island = wp.array(np.tile(mjd.tree_island, (nworld, 1 if island_enabled else 0)), dtype=int)
-  d.dof_island = wp.array(np.tile(mjd.dof_island, (nworld, 1 if island_enabled else 0)), dtype=int)
+  d.nisland = _create_named_array("nisland", np.full(nworld, mjd.nisland), shape=(nworld,), dtype=int, world_arena=world_arena)
+  d.tree_island = _create_named_array(
+    "tree_island",
+    np.tile(mjd.tree_island, (nworld, 1 if island_enabled else 0)),
+    shape=(nworld, ntree_size),
+    dtype=int,
+    world_arena=world_arena,
+  )
+  d.dof_island = _create_named_array(
+    "dof_island",
+    np.tile(mjd.dof_island, (nworld, 1 if island_enabled else 0)),
+    shape=(nworld, nv_size),
+    dtype=int,
+    world_arena=world_arena,
+  )
 
-  d.island_dofadr = wp.empty((nworld, ntree_size), dtype=int)
-  d.island_idofadr = wp.empty((nworld, ntree_size), dtype=int)
-  d.island_nv = wp.empty((nworld, ntree_size), dtype=int)
-  d.island_nefc = wp.empty((nworld, ntree_size), dtype=int)
-  d.island_ne = wp.empty((nworld, ntree_size), dtype=int)
-  d.island_nf = wp.empty((nworld, ntree_size), dtype=int)
-  d.island_efcadr = wp.empty((nworld, ntree_size), dtype=int)
-  d.nidof = wp.empty((nworld if island_enabled else 0,), dtype=int)
-  d.map_dof2idof = wp.empty((nworld, nv_size), dtype=int)
-  d.map_idof2dof = wp.empty((nworld, nv_size), dtype=int)
-  d.map_efc2iefc = wp.empty((nworld, njmax_size), dtype=int)
-  d.map_iefc2efc = wp.empty((nworld, njmax_size), dtype=int)
+  d.island_dofadr = _create_named_array("island_dofadr", None, shape=(nworld, ntree_size), dtype=int, world_arena=world_arena)
+  d.island_idofadr = _create_named_array("island_idofadr", None, shape=(nworld, ntree_size), dtype=int, world_arena=world_arena)
+  d.island_nv = _create_named_array("island_nv", None, shape=(nworld, ntree_size), dtype=int, world_arena=world_arena)
+  d.island_nefc = _create_named_array("island_nefc", None, shape=(nworld, ntree_size), dtype=int, world_arena=world_arena)
+  d.island_ne = _create_named_array("island_ne", None, shape=(nworld, ntree_size), dtype=int, world_arena=world_arena)
+  d.island_nf = _create_named_array("island_nf", None, shape=(nworld, ntree_size), dtype=int, world_arena=world_arena)
+  d.island_efcadr = _create_named_array("island_efcadr", None, shape=(nworld, ntree_size), dtype=int, world_arena=world_arena)
+  d.nidof = _create_named_array("nidof", None, shape=(nworld if island_enabled else 0,), dtype=int, world_arena=None)
+  d.map_dof2idof = _create_named_array("map_dof2idof", None, shape=(nworld, nv_size), dtype=int, world_arena=world_arena)
+  d.map_idof2dof = _create_named_array("map_idof2dof", None, shape=(nworld, nv_size), dtype=int, world_arena=world_arena)
+  d.map_efc2iefc = _create_named_array("map_efc2iefc", None, shape=(nworld, njmax_size), dtype=int, world_arena=world_arena)
+  d.map_iefc2efc = _create_named_array("map_iefc2efc", None, shape=(nworld, njmax_size), dtype=int, world_arena=world_arena)
 
-  d.dof_islandid = wp.empty((nworld, nv_size), dtype=int)
-  d.efc_islandid = wp.empty((nworld, njmax_size), dtype=int)
-  d.iqacc = wp.empty((nworld, nv_size), dtype=float)
-  d.iqacc_smooth = wp.empty((nworld, nv_size), dtype=float)
-  d.iqfrc_smooth = wp.empty((nworld, nv_size), dtype=float)
-  d.iqfrc_constraint = wp.empty((nworld, nv_size), dtype=float)
+  d.dof_islandid = _create_named_array("dof_islandid", None, shape=(nworld, nv_size), dtype=int, world_arena=world_arena)
+  d.efc_islandid = _create_named_array("efc_islandid", None, shape=(nworld, njmax_size), dtype=int, world_arena=world_arena)
+  d.iqacc = _create_named_array("iqacc", None, shape=(nworld, nv_size), dtype=float, world_arena=world_arena)
+  d.iqacc_smooth = _create_named_array("iqacc_smooth", None, shape=(nworld, nv_size), dtype=float, world_arena=world_arena)
+  d.iqfrc_smooth = _create_named_array("iqfrc_smooth", None, shape=(nworld, nv_size), dtype=float, world_arena=world_arena)
+  d.iqfrc_constraint = _create_named_array("iqfrc_constraint", None, shape=(nworld, nv_size), dtype=float, world_arena=world_arena)
 
 
 def make_data(
@@ -1030,6 +1240,7 @@ def make_data(
   njmax_nnz: Optional[int] = None,
   naconmax: Optional[int] = None,
   naccdmax: Optional[int] = None,
+  world_arena: Any | None = None,
 ) -> types.Data:
   """Creates a data object on device.
 
@@ -1044,6 +1255,9 @@ def make_data(
     njmax_nnz: Number of non-zeros in constraint Jacobian (sparse). Defaults to njmax * nv.
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
+    world_arena: Optional external arena used for world-major Data arrays.
+                 The arena must expose allocate_array(name, shape, dtype,
+                 row_bytes, contiguous_strides) and nworld.
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -1103,18 +1317,32 @@ def make_data(
   contact = types.Contact(**{f.name: _create_array(None, f.type, sizes) for f in dataclasses.fields(types.Contact)})
   contact.efc_address = wp.array(np.full((naconmax, sizes["nmaxpyramid"]), -1, dtype=int), dtype=int)
 
-  efc = _create_constraint(mjm, nworld, njmax, njmax_nnz, sizes, ENABLE_ISLANDS)
+  efc = _create_constraint(
+    mjm,
+    nworld,
+    njmax,
+    njmax_nnz,
+    sizes,
+    ENABLE_ISLANDS,
+    world_arena=world_arena,
+  )
 
   if is_sparse(mjm):
-    efc.J_rownnz = wp.zeros((nworld, njmax), dtype=int)
-    efc.J_rowadr = wp.zeros((nworld, njmax), dtype=int)
-    efc.J_colind = wp.zeros((nworld, 1, njmax_nnz), dtype=int)
-    efc.J = wp.zeros((nworld, 1, njmax_nnz), dtype=float)
+    efc.J_rownnz = _create_named_array("efc.J_rownnz", None, shape=(nworld, njmax), dtype=int, world_arena=world_arena)
+    efc.J_rowadr = _create_named_array("efc.J_rowadr", None, shape=(nworld, njmax), dtype=int, world_arena=world_arena)
+    efc.J_colind = _create_named_array("efc.J_colind", None, shape=(nworld, 1, njmax_nnz), dtype=int, world_arena=world_arena)
+    efc.J = _create_named_array("efc.J", None, shape=(nworld, 1, njmax_nnz), dtype=float, world_arena=world_arena)
   else:
-    efc.J_rownnz = wp.zeros((nworld, 0), dtype=int)
-    efc.J_rowadr = wp.zeros((nworld, 0), dtype=int)
-    efc.J_colind = wp.zeros((nworld, 0, 0), dtype=int)
-    efc.J = wp.zeros((nworld, sizes["njmax_pad"], sizes["nv_pad"]), dtype=float)
+    efc.J_rownnz = _create_named_array("efc.J_rownnz", None, shape=(nworld, 0), dtype=int, world_arena=None)
+    efc.J_rowadr = _create_named_array("efc.J_rowadr", None, shape=(nworld, 0), dtype=int, world_arena=None)
+    efc.J_colind = _create_named_array("efc.J_colind", None, shape=(nworld, 0, 0), dtype=int, world_arena=None)
+    efc.J = _create_named_array(
+      "efc.J",
+      None,
+      shape=(nworld, sizes["njmax_pad"], sizes["nv_pad"]),
+      dtype=float,
+      world_arena=world_arena,
+    )
 
   contact_kwargs = {}
   for f in dataclasses.fields(types.Contact):
@@ -1132,7 +1360,13 @@ def make_data(
   mocap_id = mjm.body_mocapid[mocap_body]
 
   d_kwargs = {
-    "qpos": wp.array(np.tile(mjm.qpos0, nworld), shape=(nworld, mjm.nq), dtype=float),
+    "qpos": _create_named_array(
+      "qpos",
+      np.tile(mjm.qpos0, nworld),
+      shape=(nworld, mjm.nq),
+      dtype=float,
+      world_arena=world_arena,
+    ),
     "contact": contact,
     "efc": efc,
     "nworld": nworld,
@@ -1144,19 +1378,35 @@ def make_data(
     "M": None,
     "qLD": None,
     # world body
-    "xquat": wp.array(np.tile(mjd.xquat, (nworld, 1)), shape=(nworld, mjm.nbody), dtype=wp.quat),
-    "xmat": wp.array(np.tile(mjd.xmat, (nworld, 1)), shape=(nworld, mjm.nbody), dtype=wp.mat33),
-    "ximat": wp.array(np.tile(mjd.ximat, (nworld, 1)), shape=(nworld, mjm.nbody), dtype=wp.mat33),
+    "xquat": _create_named_array("xquat", np.tile(mjd.xquat, (nworld, 1)), shape=(nworld, mjm.nbody), dtype=wp.quat, world_arena=world_arena),
+    "xmat": _create_named_array("xmat", np.tile(mjd.xmat, (nworld, 1)), shape=(nworld, mjm.nbody), dtype=wp.mat33, world_arena=world_arena),
+    "ximat": _create_named_array("ximat", np.tile(mjd.ximat, (nworld, 1)), shape=(nworld, mjm.nbody), dtype=wp.mat33, world_arena=world_arena),
     # static geoms
-    "geom_xpos": wp.array(np.tile(mjd.geom_xpos, (nworld, 1)), shape=(nworld, mjm.ngeom), dtype=wp.vec3),
-    "geom_xmat": wp.array(np.tile(mjd.geom_xmat, (nworld, 1)), shape=(nworld, mjm.ngeom), dtype=wp.mat33),
+    "geom_xpos": _create_named_array("geom_xpos", np.tile(mjd.geom_xpos, (nworld, 1)), shape=(nworld, mjm.ngeom), dtype=wp.vec3, world_arena=world_arena),
+    "geom_xmat": _create_named_array("geom_xmat", np.tile(mjd.geom_xmat, (nworld, 1)), shape=(nworld, mjm.ngeom), dtype=wp.mat33, world_arena=world_arena),
     # mocap
-    "mocap_pos": wp.array(np.tile(mjm.body_pos[mocap_body[mocap_id]], (nworld, 1)), shape=(nworld, mjm.nmocap), dtype=wp.vec3),
-    "mocap_quat": wp.array(
-      np.tile(mjm.body_quat[mocap_body[mocap_id]], (nworld, 1)), shape=(nworld, mjm.nmocap), dtype=wp.quat
+    "mocap_pos": _create_named_array(
+      "mocap_pos",
+      np.tile(mjm.body_pos[mocap_body[mocap_id]], (nworld, 1)),
+      shape=(nworld, mjm.nmocap),
+      dtype=wp.vec3,
+      world_arena=world_arena,
+    ),
+    "mocap_quat": _create_named_array(
+      "mocap_quat",
+      np.tile(mjm.body_quat[mocap_body[mocap_id]], (nworld, 1)),
+      shape=(nworld, mjm.nmocap),
+      dtype=wp.quat,
+      world_arena=world_arena,
     ),
     # equality constraints
-    "eq_active": wp.array(np.tile(mjm.eq_active0.astype(bool), (nworld, 1)), shape=(nworld, mjm.neq), dtype=bool),
+    "eq_active": _create_named_array(
+      "eq_active",
+      np.tile(mjm.eq_active0.astype(bool), (nworld, 1)),
+      shape=(nworld, mjm.neq),
+      dtype=bool,
+      world_arena=world_arena,
+    ),
     # island arrays
     "nisland": None,
     "tree_island": None,
@@ -1180,25 +1430,31 @@ def make_data(
     "iqfrc_smooth": None,
     "iqfrc_constraint": None,
     # sleep state: all trees start fully awake
-    "tree_asleep": wp.array(np.full((nworld, mjm.ntree), -(1 + types.MJ_MINAWAKE)), dtype=int),
-    "tree_awake": wp.array(np.ones((nworld, mjm.ntree)), dtype=int),
-    "body_awake": wp.array(np.ones((nworld, mjm.nbody)), dtype=int),
+    "tree_asleep": _create_named_array("tree_asleep", np.full((nworld, mjm.ntree), -(1 + types.MJ_MINAWAKE)), shape=(nworld, mjm.ntree), dtype=int, world_arena=world_arena),
+    "tree_awake": _create_named_array("tree_awake", np.ones((nworld, mjm.ntree)), shape=(nworld, mjm.ntree), dtype=int, world_arena=world_arena),
+    "body_awake": _create_named_array("body_awake", np.ones((nworld, mjm.nbody)), shape=(nworld, mjm.nbody), dtype=int, world_arena=world_arena),
   }
   for f in dataclasses.fields(types.Data):
     if f.name in d_kwargs:
       continue
-    d_kwargs[f.name] = _create_array(None, f.type, sizes)
+    d_kwargs[f.name] = _create_array(
+      None,
+      f.type,
+      sizes,
+      name=f.name,
+      world_arena=world_arena,
+    )
 
   d = types.Data(**d_kwargs)
 
   if is_sparse(mjm):
-    d.M = wp.zeros((nworld, 1, mjm.nC), dtype=float)
-    d.qLD = wp.zeros((nworld, 1, mjm.nC), dtype=float)
+    d.M = _create_named_array("M", None, shape=(nworld, 1, mjm.nC), dtype=float, world_arena=world_arena)
+    d.qLD = _create_named_array("qLD", None, shape=(nworld, 1, mjm.nC), dtype=float, world_arena=world_arena)
   else:
-    d.M = wp.zeros((nworld, sizes["nv_pad"], sizes["nv_pad"]), dtype=float)
-    d.qLD = wp.zeros((nworld, mjm.nv, mjm.nv), dtype=float)
+    d.M = _create_named_array("M", None, shape=(nworld, sizes["nv_pad"], sizes["nv_pad"]), dtype=float, world_arena=world_arena)
+    d.qLD = _create_named_array("qLD", None, shape=(nworld, mjm.nv, mjm.nv), dtype=float, world_arena=world_arena)
 
-  _allocate_island_arrays(mjm, d, nworld, njmax, ENABLE_ISLANDS, mjd)
+  _allocate_island_arrays(mjm, d, nworld, njmax, ENABLE_ISLANDS, mjd, world_arena=world_arena)
 
   return d
 
@@ -2741,7 +2997,7 @@ def set_const_0(m: types.Model, d: types.Data):
       outputs=[m.actuator_biasprm],
     )
 
-  wp.copy(d.qpos, qpos_saved)
+  active.copy_prefix(d.qpos, qpos_saved, d.nworld)
 
 
 def set_const(m: types.Model, d: types.Data):

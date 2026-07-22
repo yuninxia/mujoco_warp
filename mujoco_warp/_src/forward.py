@@ -17,6 +17,7 @@ from typing import Optional
 
 import warp as wp
 
+from mujoco_warp._src import active
 from mujoco_warp._src import collision_driver
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
@@ -328,7 +329,7 @@ def _advance(m: Model, d: Data, qacc: wp.array, qvel: Optional[wp.array] = None)
     outputs=[d.time],
   )
 
-  wp.copy(d.qacc_warmstart, d.qacc)
+  active.copy_prefix(d.qacc_warmstart, d.qacc, d.nworld)
 
   if not (m.opt.disableflags & DisableBit.ISLAND) and (m.opt.enableflags & EnableBit.SLEEP):
     sleep.sleep(m, d)
@@ -404,6 +405,17 @@ def _tile_euler_dense(tile: TileSet):
   return euler_dense
 
 
+@wp.kernel
+def _copy_active_m_prefix(
+  # Data in:
+  M_in: wp.array3d[float],
+  # Out:
+  M_out: wp.array3d[float],
+):
+  worldid, row, col = wp.tid()
+  M_out[worldid, row, col] = M_in[worldid, row, col]
+
+
 @event_scope
 def euler(m: Model, d: Data):
   """Euler integrator, semi-implicit in velocity."""
@@ -421,7 +433,13 @@ def euler(m: Model, d: Data):
     )
 
     if m.is_sparse:
-      M = wp.clone(d.M)
+      M = wp.empty((d.nworld, 1, m.nC), dtype=float)
+      wp.launch(
+        _copy_active_m_prefix,
+        dim=(d.nworld, 1, m.nC),
+        inputs=[d.M],
+        outputs=[M],
+      )
       qLD = wp.empty((d.nworld, 1, m.nC), dtype=float)
       qLDiagInv = wp.empty((d.nworld, m.nv), dtype=float)
       wp.launch(
@@ -555,13 +573,16 @@ def rungekutta4(m: Model, d: Data):
   A = [0.5, 0.5, 1.0]  # diagonal only
   B = [1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0]
 
-  qpos_t0 = wp.clone(d.qpos)
-  qvel_t0 = wp.clone(d.qvel)
+  qpos_t0 = wp.empty((d.nworld, m.nq), dtype=float)
+  qvel_t0 = wp.empty((d.nworld, m.nv), dtype=float)
+  active.copy_prefix(qpos_t0, d.qpos, d.nworld)
+  active.copy_prefix(qvel_t0, d.qvel, d.nworld)
   qvel_rk = wp.zeros((d.nworld, m.nv), dtype=float)
   qacc_rk = wp.zeros((d.nworld, m.nv), dtype=float)
 
   if m.na:
-    act_t0 = wp.clone(d.act)
+    act_t0 = wp.empty((d.nworld, m.na), dtype=float)
+    active.copy_prefix(act_t0, d.act, d.nworld)
     act_dot_rk = wp.zeros((d.nworld, m.na), dtype=float)
   else:
     act_t0 = None
@@ -575,12 +596,12 @@ def rungekutta4(m: Model, d: Data):
     forward(m, d)
     _rk_accumulate(m, d, b, qvel_rk, qacc_rk, act_dot_rk)
 
-  wp.copy(d.qpos, qpos_t0)
-  wp.copy(d.qvel, qvel_t0)
+  active.copy_prefix(d.qpos, qpos_t0, d.nworld)
+  active.copy_prefix(d.qvel, qvel_t0, d.nworld)
 
   if m.na:
-    wp.copy(d.act, act_t0)
-    wp.copy(d.act_dot, act_dot_rk)
+    active.copy_prefix(d.act, act_t0, d.nworld)
+    active.copy_prefix(d.act_dot, act_dot_rk, d.nworld)
 
   _advance(m, d, qacc_rk, qvel_rk)
 
@@ -1174,9 +1195,9 @@ def _qfrc_actuator_gravcomp_limits(
 def fwd_actuation(m: Model, d: Data):
   """Actuation-dependent computations."""
   if not m.nu or (m.opt.disableflags & DisableBit.ACTUATION):
-    d.act_dot.zero_()
-    d.qfrc_actuator.zero_()
-    d.actuator_force.zero_()
+    active.zero_prefix(d.act_dot, d.nworld)
+    active.zero_prefix(d.qfrc_actuator, d.nworld)
+    active.zero_prefix(d.actuator_force, d.nworld)
     return
 
   # read delayed ctrl (or direct copy if no delay)
@@ -1243,7 +1264,7 @@ def fwd_actuation(m: Model, d: Data):
     )
 
   # TODO(team): optimize performance
-  d.qfrc_actuator.zero_()
+  active.zero_prefix(d.qfrc_actuator, d.nworld)
   wp.launch(
     _qfrc_actuator,
     dim=(d.nworld, m.nu),
@@ -1349,13 +1370,13 @@ def forward(m: Model, d: Data):
   energy = m.opt.enableflags & EnableBit.ENERGY
 
   fwd_position(m, d, factorize=False)
-  d.sensordata.zero_()
+  active.zero_prefix(d.sensordata, d.nworld)
   sensor.sensor_pos(m, d)
   if energy:
     if m.sensor_e_potential == 0:  # not computed by sensor
       sensor.energy_pos(m, d)
   else:
-    d.energy.zero_()
+    active.zero_prefix(d.energy, d.nworld)
 
   fwd_velocity(m, d)
   sensor.sensor_vel(m, d)
@@ -1394,14 +1415,14 @@ def step1(m: Model, d: Data):
   """Advance simulation in two phases: before input is set by user."""
   energy = m.opt.enableflags & EnableBit.ENERGY
   fwd_position(m, d)
-  d.sensordata.zero_()
+  active.zero_prefix(d.sensordata, d.nworld)
   sensor.sensor_pos(m, d)
 
   if energy:
     if m.sensor_e_potential == 0:  # not computed by sensor
       sensor.energy_pos(m, d)
   else:
-    d.energy.zero_()
+    active.zero_prefix(d.energy, d.nworld)
 
   fwd_velocity(m, d)
   sensor.sensor_vel(m, d)

@@ -16,6 +16,7 @@
 
 import warp as wp
 
+from mujoco_warp._src import active
 from mujoco_warp._src import math
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
@@ -893,13 +894,13 @@ def crb(m: Model, d: Data):
   Accumulates composite rigid body inertias up the kinematic tree and computes the
   joint-space inertia matrix in either sparse or dense format, depending on model options.
   """
-  wp.copy(d.crb, d.cinert)
+  active.copy_prefix(d.crb, d.cinert, d.nworld)
 
   for i in reversed(range(len(m.body_tree))):
     body_tree = m.body_tree[i]
     wp.launch(_crb_accumulate, dim=(d.nworld, body_tree.size), inputs=[m.body_parentid, d.crb, body_tree], outputs=[d.crb])
 
-  d.M.zero_()
+  active.zero_prefix(d.M, d.nworld)
   if m.is_sparse:
     wp.launch(
       _M_sparse,
@@ -1045,7 +1046,7 @@ def _qLDiag_div(
 
 def _factor_i_sparse(m: Model, d: Data, M: wp.array3d[float], L: wp.array3d[float], D: wp.array2d[float]):
   """Sparse L'*D*L factorization of inertia-like matrix M, assumed spd."""
-  wp.copy(L, M)
+  active.copy_prefix(L, M, d.nworld)
 
   for i in reversed(range(len(m.qLD_updates))):
     qLD_updates = m.qLD_updates[i]
@@ -1112,7 +1113,7 @@ def _cacc_world(
 
 def _rne_cacc_world(m: Model, d: Data):
   if m.opt.disableflags & DisableBit.GRAVITY:
-    d.cacc.zero_()
+    active.zero_prefix(d.cacc, d.nworld)
   else:
     wp.launch(_cacc_world, dim=[d.nworld], inputs=[m.opt.gravity], outputs=[d.cacc])
 
@@ -3794,8 +3795,8 @@ def tendon(m: Model, d: Data):
   if not m.ntendon:
     return
 
-  d.ten_length.zero_()
-  d.ten_J.zero_()
+  active.zero_prefix(d.ten_length, d.nworld)
+  active.zero_prefix(d.ten_J, d.nworld)
 
   # Cartesian 3D points fro geom wrap points
   wrap_geom_xpos = wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector)
@@ -3823,8 +3824,8 @@ def tendon(m: Model, d: Data):
   spatial_geom = m.wrap_geom_adr.size > 0
 
   if spatial_site or spatial_geom:
-    d.wrap_xpos.zero_()
-    d.wrap_obj.zero_()
+    active.zero_prefix(d.wrap_xpos, d.nworld)
+    active.zero_prefix(d.wrap_obj, d.nworld)
 
   # process spatial site tendons
   wp.launch(

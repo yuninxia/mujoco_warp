@@ -15,6 +15,7 @@
 
 import warp as wp
 
+from mujoco_warp._src import active
 from mujoco_warp._src import math
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
@@ -768,11 +769,11 @@ def passive(m: Model, d: Data):
   dsbl_damper = m.opt.disableflags & DisableBit.DAMPER
 
   if dsbl_spring and dsbl_damper:
-    d.qfrc_spring.zero_()
-    d.qfrc_damper.zero_()
-    d.qfrc_gravcomp.zero_()
-    d.qfrc_fluid.zero_()
-    d.qfrc_passive.zero_()
+    active.zero_prefix(d.qfrc_spring, d.nworld)
+    active.zero_prefix(d.qfrc_damper, d.nworld)
+    active.zero_prefix(d.qfrc_gravcomp, d.nworld)
+    active.zero_prefix(d.qfrc_fluid, d.nworld)
+    active.zero_prefix(d.qfrc_passive, d.nworld)
     return
 
   wp.launch(
@@ -871,7 +872,7 @@ def passive(m: Model, d: Data):
   gravcomp = m.ngravcomp and not (m.opt.disableflags & DisableBit.GRAVITY)
 
   if gravcomp:
-    d.qfrc_gravcomp.zero_()
+    active.zero_prefix(d.qfrc_gravcomp, d.nworld)
     wp.launch(
       _gravity_force,
       dim=(d.nworld, m.nbody - 1, m.nv),

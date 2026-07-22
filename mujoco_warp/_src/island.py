@@ -15,6 +15,7 @@
 
 import warp as wp
 
+from mujoco_warp._src import active
 from mujoco_warp._src import types
 from mujoco_warp._src.types import ConstraintType
 from mujoco_warp._src.types import EqType
@@ -266,7 +267,7 @@ def _flood_fill(
 
 @event_scope
 def flood_fill(m: types.Model, d: types.Data, tree_tree: wp.array3d[int]):
-  d.tree_island.fill_(-1)
+  active.fill_prefix(d.tree_island, d.nworld, -1)
   stack_scratch = wp.empty((d.nworld, m.ntree * m.ntree), dtype=int)
 
   wp.launch(
@@ -281,7 +282,7 @@ def flood_fill(m: types.Model, d: types.Data, tree_tree: wp.array3d[int]):
 def island(m: types.Model, d: types.Data):
   """Discover constraint islands."""
   if m.ntree == 0:
-    d.nisland.zero_()
+    active.zero_prefix(d.nisland, d.nworld)
     return
 
   # Step 1: Find tree edges
@@ -910,7 +911,7 @@ def compute_island_mapping(m: types.Model, d: types.Data, ctx: IslandSolverConte
 
   # 4. Map DOFs
   unconstrained_cnt = wp.zeros((d.nworld, 1), dtype=int)
-  d.island_dofadr.fill_(m.nv)
+  active.fill_prefix(d.island_dofadr, d.nworld, m.nv)
   wp.launch(
     _island_map_dofs,
     dim=(d.nworld, m.nv),

@@ -15,6 +15,7 @@
 
 import warp as wp
 
+from mujoco_warp._src import active
 from mujoco_warp._src import math
 from mujoco_warp._src import support
 from mujoco_warp._src import types
@@ -3056,7 +3057,7 @@ def make_constraint(m: types.Model, d: types.Data):
           ],
         )
       else:
-        d.efc.Jqvel.zero_()
+        active.zero_prefix(d.efc.Jqvel, d.nworld)
         tile_size = m.block_dim.contact_jac_tiled
         n_dof_blocks = (m.nv_pad + tile_size - 1) // tile_size
 

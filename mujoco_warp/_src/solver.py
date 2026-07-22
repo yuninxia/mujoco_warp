@@ -17,6 +17,7 @@ from math import ceil
 
 import warp as wp
 
+from mujoco_warp._src import active
 from mujoco_warp._src import island
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
@@ -2232,7 +2233,7 @@ def _update_constraint(m: types.Model, d: types.Data, ctx: SolverContext | Inver
 
   # qfrc_constraint = efc_J.T @ efc_force
   if m.is_sparse:
-    d.qfrc_constraint.zero_()
+    active.zero_prefix(d.qfrc_constraint, d.nworld)
     wp.launch(
       _update_constraint_init_qfrc_constraint_sparse,
       dim=(d.nworld, d.njmax),
@@ -3342,8 +3343,8 @@ def init_context(m: types.Model, d: types.Data, ctx: SolverContext | InverseCont
 @event_scope
 def solve(m: types.Model, d: types.Data):
   if d.njmax == 0 or m.nv == 0:
-    wp.copy(d.qacc, d.qacc_smooth)
-    d.solver_niter.fill_(0)
+    active.copy_prefix(d.qacc, d.qacc_smooth, d.nworld)
+    active.zero_prefix(d.solver_niter, d.nworld)
   else:
     if m.ntree > 1 and not (m.opt.disableflags & types.DisableBit.ISLAND):
       ctx = _create_island_solver_context(m, d)
@@ -3361,9 +3362,9 @@ def solve(m: types.Model, d: types.Data):
 def _solve(m: types.Model, d: types.Data, ctx: SolverContext):
   """Finds forces that satisfy constraints."""
   if not (m.opt.disableflags & types.DisableBit.WARMSTART):
-    wp.copy(d.qacc, d.qacc_warmstart)
+    active.copy_prefix(d.qacc, d.qacc_warmstart, d.nworld)
   else:
-    wp.copy(d.qacc, d.qacc_smooth)
+    active.copy_prefix(d.qacc, d.qacc_smooth, d.nworld)
 
   #  context
   init_context(m, d, ctx, grad=True)
@@ -3416,7 +3417,7 @@ def _solve_island(m: types.Model, d: types.Data, ctx: IslandSolverContext):
       outputs=[d.iqacc],
     )
   else:
-    wp.copy(d.iqacc, d.iqacc_smooth)
+    active.copy_prefix(d.iqacc, d.iqacc_smooth, d.nworld)
 
   # nsolving tracks how many active islands still have unconverged globally
   nsolving = wp.zeros((1,), dtype=int)
@@ -5024,7 +5025,7 @@ def _cholesky_factorize_solve_island(
 def _init_context_island(m: types.Model, d: types.Data, ctx: IslandSolverContext, nsolving: wp.array):
   """Initialize island solver context."""
   # Init per-island scalars
-  d.solver_niter.zero_()
+  active.zero_prefix(d.solver_niter, d.nworld)
   enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
   wp.launch(
     _solve_init_efc_island(enable_sleep),
@@ -5127,7 +5128,7 @@ def _update_constraint_island(m: types.Model, d: types.Data, ctx: IslandSolverCo
 
   # qfrc_constraint = J^T @ force
   if m.is_sparse:
-    d.iqfrc_constraint.zero_()
+    active.zero_prefix(d.iqfrc_constraint, d.nworld)
     wp.launch(
       _update_constraint_init_qfrc_constraint_sparse_island,
       dim=(d.nworld, d.njmax),
@@ -5532,7 +5533,7 @@ def _solver_iteration_island(
   )
 
   # Convergence check
-  d.solver_niter.zero_()
+  active.zero_prefix(d.solver_niter, d.nworld)
   wp.launch(
     _solve_done_island,
     dim=(d.nworld, m.ntree),

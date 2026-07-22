@@ -15,6 +15,7 @@
 
 import warp as wp
 
+from mujoco_warp._src import active
 from mujoco_warp._src import derivative
 from mujoco_warp._src import forward
 from mujoco_warp._src import sensor
@@ -126,7 +127,7 @@ def inv_constraint(m: Model, d: Data):
   """Inverse constraint solver."""
   # no constraints
   if d.njmax == 0:
-    d.qfrc_constraint.zero_()
+    active.zero_prefix(d.qfrc_constraint, d.nworld)
     return
 
   ctx = solver.create_inverse_context(m, d)
@@ -143,7 +144,8 @@ def inverse(m: Model, d: Data):
   invdiscrete = m.opt.enableflags & EnableBit.INVDISCRETE
   if invdiscrete:
     # save discrete-time qacc and compute continuous-time qacc
-    qacc_discrete = wp.clone(d.qacc)
+    qacc_discrete = wp.empty((d.nworld, m.nv), dtype=float)
+    active.copy_prefix(qacc_discrete, d.qacc, d.nworld)
     discrete_acc(m, d, d.qacc)
 
   inv_constraint(m, d)
@@ -167,4 +169,4 @@ def inverse(m: Model, d: Data):
 
   if invdiscrete:
     # restore discrete-time qacc
-    wp.copy(d.qacc, qacc_discrete)
+    active.copy_prefix(d.qacc, qacc_discrete, d.nworld)
